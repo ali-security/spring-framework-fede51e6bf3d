@@ -341,6 +341,18 @@ public class ScriptTemplateViewTests {
 		assertThat(this.view.getResource("WEB-INF/web.xml")).isNull();
 	}
 
+	@Test  // CVE-2026-41843
+	public void protectedDirectoriesAreCaseInsensitive() {
+		assertThat(shouldIgnoreInputPath("WEB-INF/web.xml")).isTrue();
+		assertThat(shouldIgnoreInputPath("web-inf/web.xml")).isTrue();
+		assertThat(shouldIgnoreInputPath("Web-Inf/web.xml")).isTrue();
+		assertThat(shouldIgnoreInputPath("META-INF/MANIFEST.MF")).isTrue();
+		assertThat(shouldIgnoreInputPath("meta-inf/manifest.mf")).isTrue();
+		assertThat(shouldIgnoreInputPath("Meta-Inf/MANIFEST.MF")).isTrue();
+		assertThat(shouldIgnoreInputPath("%77eb-inf/web.xml")).isTrue();
+		assertThat(shouldIgnoreInputPath("templates/template.html")).isFalse();
+	}
+
 	@Test  // CVE-2026-22737
 	public void getScriptResourceIsNotRestrictedToResourceLoaderPath() {
 		prepareView("classpath:org/springframework/web/reactive/result/view/script/nashorn/");
@@ -394,6 +406,13 @@ public class ScriptTemplateViewTests {
 		this.view.setResourceLoaderPath(resourceLoaderPath);
 		this.view.setEngine(mock(InvocableScriptEngine.class));
 		this.view.setApplicationContext(this.context);
+	}
+
+	private boolean shouldIgnoreInputPath(String path) {
+		Method method = ReflectionUtils.findMethod(ScriptTemplateView.class, "shouldIgnoreInputPath", String.class);
+		assertThat(method).isNotNull();
+		ReflectionUtils.makeAccessible(method);
+		return (Boolean) ReflectionUtils.invokeMethod(method, this.view, path);
 	}
 
 	private boolean isResourceUnderLocation(Resource location, Resource resource) {
