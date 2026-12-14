@@ -18,17 +18,27 @@ package org.springframework.web.reactive.function.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpMethod;
+import org.springframework.util.StringUtils;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * @author Arjen Poutsma
@@ -122,6 +132,63 @@ public class PathResourceLookupFunctionTests {
 				})
 				.expectComplete()
 				.verify();
+	}
+
+	@Test  // CVE-2024-38816
+	public void rejectsBackslashPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		Resource location = new BackslashSeparatorFileSystemResource(locationFolder.toString() + "/");
+
+		// "\\..\": StringUtils#cleanPath cancels the ".." against the empty path
+		// segment, while the file system does not, escaping the location
+		assertThat(location.createRelative("\\\\..\\secret.txt").exists()).isTrue();
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		// A legitimate resource under the location is still served
+		StepVerifier.create(function.apply(rawPathRequest("/resources/response.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		// Encoded backslash traversal
+		expectNoResource(function, "/resources/%5C%5C..%5Csecret.txt");
+		expectNoResource(function, "/resources/%5C%5C%2E%2E%5Csecret.txt");
+		expectNoResource(function, "/resources/%2F%5C..%5Csecret.txt");
+	}
+
+	private void expectNoResource(PathResourceLookupFunction function, String requestUri) {
+		StepVerifier.create(function.apply(rawPathRequest(requestUri)))
+				.expectComplete()
+				.verify();
+	}
+
+	private ServerRequest rawPathRequest(String requestUri) {
+		// Use the URI variant to keep the raw, encoded request path as-is
+		MockServerHttpRequest mockRequest =
+				MockServerHttpRequest.method(HttpMethod.GET, URI.create("https://localhost" + requestUri)).build();
+		return new DefaultServerRequest(MockServerWebExchange.from(mockRequest), Collections.emptyList());
+	}
+
+
+	/**
+	 * {@link FileSystemResource} that resolves backslashes in relative paths as
+	 * folder separators, as file systems on MS Windows do.
+	 */
+	private static class BackslashSeparatorFileSystemResource extends FileSystemResource {
+
+		BackslashSeparatorFileSystemResource(String path) {
+			super(path);
+		}
+
+		@Override
+		public Resource createRelative(String relativePath) {
+			String pathToUse = StringUtils.replace(relativePath, "\\", "/");
+			return new BackslashSeparatorFileSystemResource(StringUtils.applyRelativePath(getPath(), pathToUse));
+		}
 	}
 
 }
