@@ -39,6 +39,10 @@ import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRe
 import org.springframework.web.testfixture.server.MockServerWebExchange;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.mock;
 
 /**
  * @author Arjen Poutsma
@@ -106,6 +110,34 @@ public class PathResourceLookupFunctionTests {
 	}
 
 	@Test
+	public void encodedPathTraversal() throws Exception {
+		// Use a location that must never be consulted: i.e. we're only testing upfront validations...
+		Resource location = mock(Resource.class);
+		given(location.createRelative(any())).willThrow(new AssertionError("Resource should not be resolved"));
+
+		// Singly encoded
+		testEncodedPathTraversal(location, "/resources/%2E%2E/testsecret/secret.txt");
+		testEncodedPathTraversal(location, "/resources/%2E%2E%2Ftestsecret/secret.txt");
+
+		// Doubly encoded
+		testEncodedPathTraversal(location, "/resources/%252E%252E/testsecret/secret.txt");
+		testEncodedPathTraversal(location, "/resources/%252E%252E%252Ftestsecret/secret.txt");
+		testEncodedPathTraversal(location, "/resources/%252F%252F%252E%252E%252F%252F%252E%252E/testsecret/secret.txt");
+	}
+
+	private void testEncodedPathTraversal(Resource location, String requestPath) {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+		MockServerHttpRequest mockRequest = MockServerHttpRequest
+				.method(HttpMethod.GET, URI.create("https://localhost" + requestPath)).build();
+		ServerRequest request = new DefaultServerRequest(
+				MockServerWebExchange.from(mockRequest), Collections.emptyList());
+
+		StepVerifier.create(function.apply(request))
+				.expectComplete()
+				.verify();
+	}
+
+	@Test
 	public void composeResourceLookupFunction() throws Exception {
 		ClassPathResource defaultResource = new ClassPathResource("response.txt", getClass());
 
@@ -158,6 +190,71 @@ public class PathResourceLookupFunctionTests {
 		expectNoResource(function, "/resources/%5C%5C..%5Csecret.txt");
 		expectNoResource(function, "/resources/%5C%5C%2E%2E%5Csecret.txt");
 		expectNoResource(function, "/resources/%2F%5C..%5Csecret.txt");
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsEncodedPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		StepVerifier.create(function.apply(rawPathRequest("/resources/response.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		// Encoded "//../": StringUtils#cleanPath cancels the ".." against the empty
+		// path segment, while the file system does not, escaping the location
+		expectNoResource(function, "/resources/%2F%2F..%2Fsecret.txt");
+		expectNoResource(function, "/resources/%2F%2F%2E%2E%2Fsecret.txt");
+		expectNoResource(function, "/resources/%252F%252F%252E%252E%252Fsecret.txt");
+
+		// Encoded and double encoded "../"
+		expectNoResource(function, "/resources/%2E%2E%2Fsecret.txt");
+		expectNoResource(function, "/resources/%252E%252E%252Fsecret.txt");
+		expectNoResource(function, "/resources/%2E%2E%2F%2E%2E%2Fsecret.txt");
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsEncodedPathTraversalThroughSymbolicLink(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path outsideFolder = Files.createDirectory(temporaryFolder.resolve("outside"));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		createSymbolicLink(locationFolder.resolve("link"), outsideFolder);
+
+		Resource location = new FileSystemResource(locationFolder.toString() + "/");
+
+		// "link/../": StringUtils#cleanPath cancels the ".." against "link", while the
+		// file system resolves it against the link target, escaping the location
+		assertThat(location.createRelative("link/../secret.txt").exists()).isTrue();
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		// A legitimate resource under the location is still served
+		StepVerifier.create(function.apply(rawPathRequest("/resources/response.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		// Encoded and plain ".." behind a symbolic link
+		expectNoResource(function, "/resources/link/%2e%2e/secret.txt");
+		expectNoResource(function, "/resources/link/%2E%2E/secret.txt");
+		expectNoResource(function, "/resources/link/../secret.txt");
+	}
+
+	private static void createSymbolicLink(Path link, Path target) {
+		try {
+			Files.createSymbolicLink(link, target);
+		}
+		catch (IOException | UnsupportedOperationException ex) {
+			// e.g. MS Windows without the privilege to create symbolic links
+			assumeTrue(false, "Symbolic links not supported: " + ex);
+		}
 	}
 
 	private void expectNoResource(PathResourceLookupFunction function, String requestUri) {

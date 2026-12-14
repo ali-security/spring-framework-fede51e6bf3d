@@ -65,6 +65,13 @@ class PathResourceLookupFunction implements Function<ServerRequest, Mono<Resourc
 		}
 
 		pathContainer = this.pattern.extractPathWithinPattern(pathContainer);
+
+		// Check the raw path as well: processPath may decode and normalize away
+		// escape sequences that need to be validated in their encoded form.
+		if (isInvalidEncodedInputPath(pathContainer.value())) {
+			return Mono.empty();
+		}
+
 		String path = processPath(pathContainer.value());
 		if (!StringUtils.hasText(path) || isInvalidPath(path)) {
 			return Mono.empty();
@@ -105,7 +112,8 @@ class PathResourceLookupFunction implements Function<ServerRequest, Mono<Resourc
 	private String processPath(String path) {
 		path = StringUtils.replace(path, "\\", "/");
 		path = cleanDuplicateSlashes(path);
-		return cleanLeadingSlash(path);
+		path = cleanLeadingSlash(path);
+		return normalizePath(path);
 	}
 
 	private String cleanDuplicateSlashes(String path) {
@@ -147,6 +155,30 @@ class PathResourceLookupFunction implements Function<ServerRequest, Mono<Resourc
 		return (slash ? "/" : "");
 	}
 
+	private static String normalizePath(String path) {
+		String result = path;
+		result = decode(result);
+		if (result.contains("%")) {
+			result = decode(result);
+		}
+		if (!StringUtils.hasText(result)) {
+			return result;
+		}
+		if (result.contains("../")) {
+			return StringUtils.cleanPath(result);
+		}
+		return path;
+	}
+
+	private static String decode(String path) {
+		try {
+			return UriUtils.decode(path, StandardCharsets.UTF_8);
+		}
+		catch (Exception ex) {
+			return "";
+		}
+	}
+
 	private boolean isInvalidPath(String path) {
 		if (path.contains("WEB-INF") || path.contains("META-INF")) {
 			return true;
@@ -157,7 +189,7 @@ class PathResourceLookupFunction implements Function<ServerRequest, Mono<Resourc
 				return true;
 			}
 		}
-		return path.contains("..") && StringUtils.cleanPath(path).contains("../");
+		return path.contains("../");
 	}
 
 	/**
@@ -172,6 +204,17 @@ class PathResourceLookupFunction implements Function<ServerRequest, Mono<Resourc
 				String decodedPath = URLDecoder.decode(path, StandardCharsets.UTF_8.name());
 				if (isInvalidPath(decodedPath)) {
 					return true;
+				}
+				if (decodedPath.contains("%")) {
+					// Guard against multiple levels of encoding
+					decodedPath = URLDecoder.decode(decodedPath, StandardCharsets.UTF_8.name());
+					if (isInvalidPath(decodedPath)) {
+						return true;
+					}
+					decodedPath = processPath(decodedPath);
+					if (isInvalidPath(decodedPath)) {
+						return true;
+					}
 				}
 				decodedPath = processPath(decodedPath);
 				if (isInvalidPath(decodedPath)) {
@@ -223,6 +266,13 @@ class PathResourceLookupFunction implements Function<ServerRequest, Mono<Resourc
 				String decodedPath = URLDecoder.decode(resourcePath, StandardCharsets.UTF_8.name());
 				if (decodedPath.contains("../") || decodedPath.contains("..\\")) {
 					return true;
+				}
+				if (decodedPath.contains("%")) {
+					// Guard against multiple levels of encoding
+					decodedPath = URLDecoder.decode(decodedPath, StandardCharsets.UTF_8.name());
+					if (decodedPath.contains("../") || decodedPath.contains("..\\")) {
+						return true;
+					}
 				}
 			}
 			catch (IllegalArgumentException ex) {
